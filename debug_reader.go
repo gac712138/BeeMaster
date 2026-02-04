@@ -14,6 +14,9 @@ func PerformFinalDebugCheck(t Transporter, meta FileMeta, prefix string) (bool, 
 	fmt.Printf("%s ⚖️  === 啟動語音一致性比對 ===\n", prefix)
 	fmt.Printf("%s 🤝 === 連線成功 (握手完成) ===\n", prefix)
 
+	fmt.Printf("%s ⏳ 正在緩衝連線，等待 10 秒...\n", prefix)
+	time.Sleep(10 * time.Second)
+
 	// 1. 顯示本地檔案資訊
 	if len(meta.RawData) < 606 {
 		return false, fmt.Errorf("本地檔案資料不足 (<606 bytes)")

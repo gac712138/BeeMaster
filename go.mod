@@ -3,6 +3,11 @@ module BM2
 go 1.24.2
 
 require (
+	go.bug.st/serial v1.6.4
+	tinygo.org/x/bluetooth v0.14.0
+)
+
+require (
 	github.com/creack/goselect v0.1.2 // indirect
 	github.com/go-ole/go-ole v1.2.6 // indirect
 	github.com/godbus/dbus/v5 v5.1.0 // indirect
@@ -12,8 +17,6 @@ require (
 	github.com/soypat/seqs v0.0.0-20250124201400-0d65bc7c1710 // indirect
 	github.com/tinygo-org/cbgo v0.0.4 // indirect
 	github.com/tinygo-org/pio v0.2.0 // indirect
-	go.bug.st/serial v1.6.4 // indirect
 	golang.org/x/exp v0.0.0-20241204233417-43b7b7cde48d // indirect
 	golang.org/x/sys v0.19.0 // indirect
-	tinygo.org/x/bluetooth v0.14.0 // indirect
 )
