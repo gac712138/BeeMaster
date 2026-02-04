@@ -15,15 +15,17 @@ var (
 	scanMutex     sync.Mutex
 	allJobsDoneWg sync.WaitGroup
 
-	TargetFiles = []string{"234.ads"}
+	// 請確認這是你要燒錄的正確檔案
+	TargetFiles = []string{"123.ads"}
 
-	// 這裡填入目標 ID 的後綴
+	// 目標 ID 清單
 	TargetIDs = []string{
 		"LLBMTPE006517",
 		"LLBMTPE006418",
 		"LLBMTPE005801",
 		"LLBCHKG006415",
-		"LLVJTYO006512", // 增加 O/0 容錯
+		"LLVJTY0006512",
+		"LLVJTYO006512", // 容錯 O/0
 	}
 
 	WorkerPorts = []string{
@@ -33,14 +35,20 @@ var (
 )
 
 func main() {
-	fmt.Println("🏭 BeeMaster 模組化產線系統 V2.6 (Dart Protocol Compliant)")
+	// 🔥 正式更名為 BeeMaster V3.0
+	fmt.Println("==================================================")
+	fmt.Println("🏭 BeeMaster 產線燒錄系統 V3.0 (Stable Release)")
+	fmt.Println("   - Protocol: Dart Standard (192 bytes/pkt)")
+	fmt.Println("   - Audio: +0x80 Encoded")
+	fmt.Println("   - Mode: ID Match Targeting")
+	fmt.Println("==================================================")
 
 	// 1. 解析檔案
 	fileMetas := make(map[string]FileMeta)
 	for _, fname := range TargetFiles {
 		meta := ParseADSFile(fname)
 		if meta.SizeKB == 0 {
-			fmt.Printf("❌ 解析失敗: %s\n", fname)
+			fmt.Printf("❌ 解析失敗或是空檔案: %s\n", fname)
 		}
 		fileMetas[fname] = meta
 	}
@@ -52,15 +60,15 @@ func main() {
 	}
 
 	// 2. 啟動工人
-	fmt.Println("👷 正在派遣產線工人...")
+	fmt.Println("👷 正在派遣產線工人 (Workers Ready)...")
 	for _, port := range WorkerPorts {
 		go productionWorker(port, jobQueue, fileMetas)
 	}
 
-	// 3. 啟動掃描 (ID 比對)
+	// 3. 啟動掃描
 	go StartIDScanner(TargetIDs, jobQueue)
 
-	fmt.Println("✅ 系統啟動完成 (Ctrl+C 結束)...")
+	fmt.Println("✅ 系統啟動完成 (按 Ctrl+C 結束)...")
 	select {}
 }
 
@@ -85,6 +93,7 @@ func StartIDScanner(targets []string, queue chan Job) {
 
 		isTarget := false
 		for _, targetID := range targets {
+			// 只要名稱包含目標 ID 就算選中
 			if strings.Contains(name, targetID) {
 				isTarget = true
 
@@ -92,7 +101,7 @@ func StartIDScanner(targets []string, queue chan Job) {
 				if _, exists := foundDevices[mac]; !exists {
 					foundDevices[mac] = name
 					fmt.Printf("\n🎯 [MATCHED] 捕獲目標：%s (ID:%s) | RSSI: %d\n", name, targetID, rssi)
-					fmt.Printf("   🚀 派發任務 -> 等待工人接手...\n")
+					fmt.Printf("   🚀 派發任務 -> 佇列中...\n")
 					queue <- Job{Name: name, MAC: mac, CurrentOffset: 0}
 				}
 				scanMutex.Unlock()
@@ -126,19 +135,20 @@ func productionWorker(port string, jobs chan Job, metas map[string]FileMeta) {
 				return false
 			}
 
-			// B. 校驗
+			// B. 校驗 (Verify & Reboot)
 			if !VerifyChecksumAndReboot(t, meta, prefix) {
 				return false
 			}
 
 			t.Disconnect()
 
-			fmt.Printf("%s 🛌 等待設備重啟 (20秒)...\n", prefix)
+			// 等待設備重啟 (20秒) - 確保設備完全開機
+			fmt.Printf("%s 🛌 設備重啟中，等待 20 秒...\n", prefix)
 			time.Sleep(20 * time.Second)
 
-			// C. 比對
+			// C. 比對 (Final Check)
 			if t.Connect(job.MAC) != nil {
-				fmt.Printf("%s ❌ 比對連線失敗\n", prefix)
+				fmt.Printf("%s ❌ 比對連線失敗 (設備可能未開機)\n", prefix)
 				return false
 			}
 			match, _ := PerformFinalDebugCheck(t, meta, prefix)
@@ -147,6 +157,7 @@ func productionWorker(port string, jobs chan Job, metas map[string]FileMeta) {
 				return false
 			}
 
+			// D. 最終重啟 (離開 Engineering Mode)
 			var f uint16
 			t.SendCmd(0x20, &f, []byte{0xE4, 0x00, 0x01})
 			return true
@@ -155,7 +166,7 @@ func productionWorker(port string, jobs chan Job, metas map[string]FileMeta) {
 		if success {
 			fmt.Printf("%s 🎉 任務圓滿完成！\n", prefix)
 		} else {
-			fmt.Printf("%s ♻️ 任務失敗，釋放目標...\n", prefix)
+			fmt.Printf("%s ♻️ 任務失敗，釋放目標，等待重新掃描...\n", prefix)
 			releaseDevice(job.MAC)
 			time.Sleep(2 * time.Second)
 		}

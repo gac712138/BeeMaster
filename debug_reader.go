@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"text/tabwriter"
@@ -11,6 +12,7 @@ import (
 // PerformFinalDebugCheck 執行最終的一致性比對
 func PerformFinalDebugCheck(t Transporter, meta FileMeta, prefix string) (bool, error) {
 	fmt.Printf("%s ⚖️  === 啟動語音一致性比對 ===\n", prefix)
+	fmt.Printf("%s 🤝 === 連線成功 (握手完成) ===\n", prefix)
 
 	// 1. 顯示本地檔案資訊
 	if len(meta.RawData) < 606 {
@@ -18,25 +20,21 @@ func PerformFinalDebugCheck(t Transporter, meta FileMeta, prefix string) (bool, 
 	}
 	_, localTracks := parseHeaderBytes(meta.RawData[:606], "Local ADS", prefix)
 
-	// 2. 讀取設備資訊
-	fmt.Printf("%s ⏳ 正在從設備讀取資料 (過濾雜訊中)...", prefix)
-
-	t.ResetBuffer()
-	var f uint16 = 0
-	// 發送讀取 Header 指令 (0xC6)
-	readCmd := []byte{0xC6, 0x00, 0x00, 0x00, 0x00, 0x5E, 0x02}
-
-	if err := t.SendCmd(0x20, &f, readCmd); err != nil {
-		fmt.Printf("\n")
-		return false, fmt.Errorf("發送讀取指令失敗: %v", err)
+	// 解鎖設備
+	fmt.Printf("%s 🔓 正在解鎖設備 (Set Engineering Mode)...\n", prefix)
+	if !unlockDevice(t, prefix) {
+		fmt.Printf("%s ❌ 解鎖失敗，無法讀取\n", prefix)
+		return false, fmt.Errorf("解鎖失敗")
 	}
 
-	// 等待回應 (使用濾波器)
-	deviceTracks := performFilteredReadModular(t, prefix)
-	fmt.Printf("\n") // 換行
+	// 2. 讀取設備資訊 (使用分頁讀取)
+	fmt.Printf("%s 📥 === 正在讀取資料 (分頁讀取 192 bytes/page) ===\n", prefix)
+
+	deviceTracks := performPagedRead(t, prefix)
+	fmt.Printf("\n")
 
 	if deviceTracks == nil {
-		fmt.Printf("%s ❌ 讀取設備失敗 (Timeout 或 格式錯誤)\n", prefix)
+		fmt.Printf("%s ❌ 讀取設備失敗 (資料不完整)\n", prefix)
 		return false, fmt.Errorf("無法讀取設備")
 	}
 
@@ -45,7 +43,161 @@ func PerformFinalDebugCheck(t Transporter, meta FileMeta, prefix string) (bool, 
 	return match, nil
 }
 
-// performComparisonModular 產生比對表格
+// unlockDevice 發送 0xE6 指令並等待確認
+func unlockDevice(t Transporter, prefix string) bool {
+	var f uint16 = 0
+	for i := 0; i < 3; i++ {
+		t.ResetBuffer()
+		t.SendCmd(0x20, &f, []byte{0xE6, 0x01})
+		if err := t.WaitForACK(2 * time.Second); err == nil {
+			return true
+		} else {
+			if i < 2 {
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+	}
+	return false
+}
+
+// performPagedRead 分頁讀取：每次讀取 ChunkSize，直到湊齊 TargetSize
+func performPagedRead(t Transporter, prefix string) map[int]TrackInfo {
+	payloadBuffer := make([]byte, 0, 1024)
+	rawBuffer := make([]byte, 0, 4096) // 用於暫存 0xC7 封包片段
+
+	magicCode := []byte{0x27, 0x9D}
+	targetSize := 606
+	chunkSize := 192 // 依照 Dart Protocol 設定
+
+	// 總超時時間
+	totalDeadline := time.Now().Add(25 * time.Second)
+
+	// 當前請求的參數
+	currentOffset := 0
+
+	for len(payloadBuffer) < targetSize {
+		if time.Now().After(totalDeadline) {
+			fmt.Printf("\n%s ❌ 讀取總時長超時", prefix)
+			break
+		}
+
+		// 計算這次要讀多少
+		needed := targetSize - len(payloadBuffer)
+		reqSize := chunkSize
+		if needed < reqSize {
+			reqSize = needed
+		}
+
+		// 發送讀取指令
+		// fmt.Printf("\n%s 📤 請求 Offset: %d, Size: %d", prefix, currentOffset, reqSize)
+		sendReadCommand(t, currentOffset, reqSize)
+
+		// 等待這一塊資料回來 (小迴圈)
+		chunkDeadline := time.Now().Add(2500 * time.Millisecond)
+		chunkReceived := false
+
+		for time.Now().Before(chunkDeadline) {
+			chunk, err := t.ReadResponse(50 * time.Millisecond)
+			if err == nil && len(chunk) > 0 {
+				rawBuffer = append(rawBuffer, chunk...)
+
+				// === 解析 0xC7 封包 ===
+				// [25] [Target] ... [Len_L] [Len_H] [Payload(C7...)] [Checksum]
+				for len(rawBuffer) > 8 {
+					startIdx := bytes.IndexByte(rawBuffer, 0x25)
+					if startIdx == -1 {
+						if len(rawBuffer) > 5 {
+							rawBuffer = rawBuffer[len(rawBuffer)-5:]
+						}
+						break
+					}
+					if startIdx > 0 {
+						rawBuffer = rawBuffer[startIdx:]
+					}
+					if len(rawBuffer) < 8 {
+						break
+					}
+
+					payloadLen := int(rawBuffer[6]) | (int(rawBuffer[7]) << 8)
+					packetLen := 8 + payloadLen + 1
+
+					if len(rawBuffer) < packetLen {
+						break
+					} // 等待更多資料
+
+					// 提取 Payload
+					payload := rawBuffer[8 : 8+payloadLen]
+
+					// 檢查是否為 0xC7 回應
+					if len(payload) > 0 && payload[0] == 0xC7 {
+						realData := payload[1:] // 去掉 C7
+
+						// 將資料加入主 Buffer
+						payloadBuffer = append(payloadBuffer, realData...)
+						currentOffset += len(realData)
+						chunkReceived = true
+
+						fmt.Printf(".") // 進度點
+					}
+
+					// 移除已處理的封包
+					rawBuffer = rawBuffer[packetLen:]
+				}
+
+				// 如果這一次請求的資料已經湊齊了，就跳出等待迴圈，進行下一次請求
+				if chunkReceived {
+					// 這裡做個簡單判斷：如果有收到資料，我們就假設這一輪 OK，
+					// 讓外層迴圈去判斷長度是否足夠，不夠會再發新的 Offset 請求
+					break
+				}
+			}
+		}
+
+		if !chunkReceived {
+			fmt.Print("↻") // 超時重試符號
+			// 不更新 currentOffset，外層迴圈會再次用同樣的 Offset 重發指令
+		} else {
+			// 稍微等一下再發下一個請求，避免塞爆
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// 讀取完成，開始解析
+	idx := bytes.Index(payloadBuffer, magicCode)
+	if idx != -1 {
+		if len(payloadBuffer) >= idx+606 {
+			fmt.Printf("\n%s ✨ 讀取完成 (%d bytes)！解析中...\n", prefix, len(payloadBuffer))
+			headerData := payloadBuffer[idx : idx+606]
+			_, tracks := parseHeaderBytes(headerData, "Device ADS", prefix)
+			return tracks
+		}
+	}
+
+	fmt.Printf("\n%s [Debug] 最終 PayloadBuffer 長度: %d (Hex: %s...)\n", prefix, len(payloadBuffer), hex.EncodeToString(safeSlice(payloadBuffer, 20)))
+	return nil
+}
+
+func safeSlice(b []byte, n int) []byte {
+	if len(b) > n {
+		return b[:n]
+	}
+	return b
+}
+
+// sendReadCommand 發送 0xC6 讀取 Header (支援 Offset 和 Size)
+func sendReadCommand(t Transporter, offset int, size int) {
+	t.ResetBuffer()
+	var f uint16 = 0
+
+	// Payload: 0xC6 + Offset(4) + Size(2)
+	readCmd := make([]byte, 0, 7)
+	readCmd = append(readCmd, 0xC6)
+	readCmd = append(readCmd, byte(offset&0xff), byte((offset>>8)&0xff), byte((offset>>16)&0xff), byte((offset>>24)&0xff))
+	readCmd = append(readCmd, byte(size&0xff), byte((size>>8)&0xff))
+
+	t.SendCmd(0x20, &f, readCmd)
+}
+
 func performComparisonModular(local, device map[int]TrackInfo, prefix string) bool {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintf(w, "%s No.\tLocal ID\tDev ID\tSize (L/D)\tResult\n", prefix)
@@ -94,68 +246,4 @@ func performComparisonModular(local, device map[int]TrackInfo, prefix string) bo
 	}
 
 	return allMatch
-}
-
-// performFilteredReadModular 負責撈取資料並解析 (雜訊過濾版)
-func performFilteredReadModular(t Transporter, prefix string) map[int]TrackInfo {
-	// 使用動態 Buffer 來累積資料
-	processingBuffer := make([]byte, 0, 4096)
-
-	// 設定超時
-	endTime := time.Now().Add(8 * time.Second)
-
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	// 定義 Magic Code
-	magicCode := []byte{0x27, 0x9D}
-	neededSize := 606 // Header 固定大小
-
-	for time.Now().Before(endTime) {
-		select {
-		case <-ticker.C:
-			fmt.Print(".") // 進度點
-		default:
-		}
-
-		// 每次讀取一小塊
-		chunk, err := t.ReadResponse(100 * time.Millisecond)
-		if err == nil && len(chunk) > 0 {
-			processingBuffer = append(processingBuffer, chunk...)
-
-			// === 核心過濾邏輯 ===
-
-			// 1. 搜尋 Magic Code
-			idx := bytes.Index(processingBuffer, magicCode)
-
-			if idx != -1 {
-				// 找到了 Magic Code！
-				// 檢查剩餘長度是否足夠解析
-				if len(processingBuffer) >= idx+neededSize {
-					// 長度足夠，提取 Header
-					headerData := processingBuffer[idx : idx+neededSize]
-
-					// 這裡可以加一個簡單的 Checksum 檢查 (參考 Dart)
-					// 但為了容錯，我們直接解析
-					_, tracks := parseHeaderBytes(headerData, "Device ADS", prefix)
-					return tracks
-				}
-				// 長度還不夠，繼續讀取，但可以丟棄 Magic Code 之前的垃圾資料
-				if idx > 0 {
-					processingBuffer = processingBuffer[idx:]
-				}
-			} else {
-				// 沒找到 Magic Code
-				// 為了防止 Buffer 無限膨脹，如果累積太多且沒找到頭，保留最後幾個 byte (避免切斷 Magic Code)，其餘丟棄
-				if len(processingBuffer) > 2048 {
-					// 保留最後 10 bytes，以防 [0x27] 在倒數第二個位置，[0x9D] 在下一次讀取進來
-					keepSize := 10
-					if len(processingBuffer) > keepSize {
-						processingBuffer = processingBuffer[len(processingBuffer)-keepSize:]
-					}
-				}
-			}
-		}
-	}
-	return nil
 }
