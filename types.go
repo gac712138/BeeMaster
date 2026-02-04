@@ -21,4 +21,10 @@ type Job struct {
 	MAC           string
 	CurrentOffset int
 	IsReburn      bool
+	SkipBurn      bool
+}
+
+type Stats struct {
+	TotalSuccess int
+	TotalFailed  int
 }
